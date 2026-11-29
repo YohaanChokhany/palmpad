@@ -1,0 +1,13 @@
+// Copy to Signing.xcconfig (gitignored) and fill in.
+//
+// DEVELOPMENT_TEAM: your Personal Team ID. Find it in Xcode, Settings, Accounts,
+// select your Apple ID, then the team; or after a first signed build, in
+// Keychain Access under "Apple Development: <you> (<TEAM_ID>)" in the cert's
+// Organizational Unit field.
+//
+// BUNDLE_ID_PREFIX: must be globally unique for Personal Team signing.
+// Keep both stable: changing the helper's signing identity resets its
+// Accessibility grant.
+
+DEVELOPMENT_TEAM = ABCDE12345
+BUNDLE_ID_PREFIX = com.yourname.palmpad

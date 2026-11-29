@@ -1,0 +1,21 @@
+.DS_Store
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+.build/
+.swiftpm/
+*.ipa
+*.dSYM.zip
+*.dSYM
+.env
+
+# XcodeGen output: regenerate with `xcodegen generate`
+*.xcodeproj/
+PalmpadiOS/Info.plist
+PalmpadMac/Info.plist
+PalmpadWidgets/Info.plist
+*.entitlements
+
+# Personal signing values
+Config/Signing.xcconfig

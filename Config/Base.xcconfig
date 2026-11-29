@@ -1,0 +1,7 @@
+// Shared build settings for both targets.
+// Personal signing values override these from Signing.xcconfig (gitignored).
+// The `?` makes the include optional, so the project still opens without it.
+
+BUNDLE_ID_PREFIX = com.example.palmpad
+
+#include? "Signing.xcconfig"
