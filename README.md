@@ -35,6 +35,10 @@ Move the Mac app to Applications to let it open at login. Keep the same team and
 
 The shared protocol has its own tests: `cd Packages/PalmpadKit && swift test`.
 
+### Keeping the iPhone app from expiring
+
+With a free Apple ID, the iPhone app stops opening 7 days after it was installed. `scripts/reinstall-iphone.sh install-agent` sets up a background job that checks every 15 minutes and reinstalls at most once a day, whenever the phone can be reached (plugged in, or on a network where the Mac can see it). It builds the latest commit from a clean copy, waits while the app is in use unless the copy is about to expire, and sends a notification when the phone needs plugging in or Xcode needs you to sign in again. `scripts/reinstall-iphone.sh status` shows when the installed copy expires; `--now` reinstalls straight away; `uninstall-agent` removes the job.
+
 ## How it's built
 
 - `PalmpadiOS/`: the iPhone app (SwiftUI, with UIKit touch handling for the trackpad), its Live Activity, App Intents and widgets (`PalmpadWidgets/`).
