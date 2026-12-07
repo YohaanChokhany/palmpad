@@ -12,6 +12,9 @@ final class MacControls {
     var onChange: (() -> Void)?
 
     private let queue: DispatchQueue
+    /// Brightness keys are posted from here, not the server queue: posting can block while
+    /// macOS works through earlier keys, and that must not hold up pointer input.
+    private let keyQueue = DispatchQueue(label: "palmpad.helper.brightness", qos: .userInteractive)
     private var keepAwakeAssertion: IOPMAssertionID?
     private var brightnessCheck: DispatchWorkItem?
     private var lastBrightness: Double?
@@ -52,10 +55,10 @@ final class MacControls {
         case .setKeepAwake(let on):
             setKeepAwake(on)
         case .setBrightness(let level):
-            setBrightness(level)
+            keyQueue.async { [self] in setBrightness(level) }
         case .stepBrightness(let up):
             // A real key step, with macOS's own animation and indicator.
-            MediaKeys.press(up ? .brightnessUp : .brightnessDown)
+            keyQueue.async { MediaKeys.press(up ? .brightnessUp : .brightnessDown) }
         case .setDarkMode(let on):
             DispatchQueue.main.async {
                 let script = "tell application \"System Events\" to tell appearance preferences to set dark mode to \(on)"
@@ -125,7 +128,7 @@ final class MacControls {
     /// it, which flickers). So the slider is followed with keys
     /// alone, pressed in quick succession the way a held key repeats: a full step (1/16)
     /// while far off, fine Shift-Option steps (1/64) for the last stretch. macOS animates
-    /// each one, which is what makes it smooth.
+    /// each one, which is what makes it smooth. All of it runs on `keyQueue`.
     private var brightnessTarget: Double?
     private var keyLevel: Double = 0
     private var keyRepeat: DispatchSourceTimer?
@@ -139,7 +142,7 @@ final class MacControls {
         brightnessTarget = target
         brightnessCheck?.cancel()
         guard keyRepeat == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: keyQueue)
         // About the rate a held brightness key repeats.
         timer.schedule(deadline: .now(), repeating: 1.0 / 30)
         timer.setEventHandler { [weak self] in self?.keyStep() }
@@ -171,10 +174,11 @@ final class MacControls {
         // dropped), set the exact level so the slider and the screen agree.
         let check = DispatchWorkItem { [weak self] in
             if let now = Brightness.get(), abs(now - target) > 1.0 / 64 { Brightness.set(target) }
-            self?.lastBrightness = self?.brightness
+            let level = Brightness.get()
+            self?.queue.async { self?.lastBrightness = level }
         }
         brightnessCheck = check
-        queue.asyncAfter(deadline: .now() + 0.6, execute: check)
+        keyQueue.asyncAfter(deadline: .now() + 0.6, execute: check)
     }
 
     // MARK: Helpers
@@ -206,31 +210,68 @@ final class MacControls {
 
 /// The built-in display's brightness through the private DisplayServices framework (what
 /// Control Center uses). External displays don't take it; those would need DDC.
+///
+/// Called from the server queue and the brightness key queue, hence the lock.
 enum Brightness {
     private typealias Getter = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias Setter = @convention(c) (CGDirectDisplayID, Float) -> Int32
 
+    private static let log = Logger.helper("controls")
     private static let framework = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
     private static let getter = dlsym(framework, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: Getter.self) }
     private static let setter = dlsym(framework, "DisplayServicesSetBrightness").map { unsafeBitCast($0, to: Setter.self) }
 
-    /// The active built-in display, if any (none in clamshell mode).
+    private static let lock = NSLock()
+    /// The last level read successfully, shown through a read that fails while the panel is
+    /// still there (asleep, waking, mid-animation) instead of blanking the slider.
+    private static var lastGood: Double?
+    private static var lastProblem: String?
+
+    /// The built-in display, if it's on (none in clamshell mode). Searched among online
+    /// displays, not active ones: while mirroring (a projector over HDMI, say) only the
+    /// mirror set's main display is active, so the built-in panel went missing and the
+    /// phone's brightness slider was blank.
     private static var builtIn: CGDirectDisplayID? {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
-        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return nil }
+        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return nil }
         return ids.prefix(Int(count)).first { CGDisplayIsBuiltin($0) != 0 }
     }
 
     static func get() -> Double? {
-        guard let getter, let display = builtIn else { return nil }
-        var level: Float = -1
-        guard getter(display, &level) == 0, level >= 0 else { return nil }
-        return Double(level)
+        lock.withLock {
+            guard let getter else {
+                note("DisplayServices unavailable")
+                return nil
+            }
+            guard let display = builtIn else {
+                lastGood = nil
+                note("no built-in display online")
+                return nil
+            }
+            var level: Float = -1
+            let result = getter(display, &level)
+            let asleep = CGDisplayIsAsleep(display) != 0
+            // An asleep panel can read as 0; the level it wakes to is the last one seen.
+            if result == 0, level >= 0, !(asleep && lastGood != nil) {
+                lastGood = Double(level)
+                lastProblem = nil
+                return lastGood
+            }
+            note("read failed: result \(result), level \(level), asleep \(asleep), mirrored \(CGDisplayIsInMirrorSet(display) != 0)")
+            return lastGood
+        }
     }
 
     static func set(_ level: Double) {
-        guard let setter, let display = builtIn else { return }
+        guard let setter, let display = lock.withLock({ builtIn }) else { return }
         _ = setter(display, Float(min(max(level, 0), 1)))
+    }
+
+    /// Logs a new reason the level can't be read, once (the poll asks every second).
+    private static func note(_ problem: String) {
+        guard problem != lastProblem else { return }
+        lastProblem = problem
+        log.error("Brightness: \(problem, privacy: .public)")
     }
 }

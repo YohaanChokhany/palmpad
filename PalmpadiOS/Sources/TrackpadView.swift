@@ -227,6 +227,7 @@ final class TrackpadView: UIView {
     private func handleMotion(_ samples: [FingerUpdate], event: UIEvent?, now: TimeInterval) {
         var total = CGPoint.zero
         var lastTime = lastMoveTime
+        var scrollOutputs: [ScrollOutput] = []
         for sample in samples {
             let share = fingers.apply(sample)
             total.x += share.x
@@ -237,10 +238,13 @@ final class TrackpadView: UIView {
                     flushPendingRightClick()
                     scrollSent = true
                 }
-                forward(outputs)
+                scrollOutputs += outputs
             }
             lastTime = sample.time
         }
+        // One callback carries several touch samples; sent together, their moves become one
+        // message with the running total.
+        forward(scrollOutputs)
         let dt = max(now - lastMoveTime, 1.0 / 240)
         lastMoveTime = now
         travel += hypot(total.x, total.y)
@@ -402,8 +406,16 @@ final class TrackpadView: UIView {
 
     /// Sends what ScrollSession produced. Finger scrolling and momentum each get their own
     /// stroke number with a running total, as the wire protocol expects (design doc 5.4).
+    /// Sends the scroll session's outputs. Consecutive moves go as one message: each carries
+    /// the total since the scroll began, so only the last of a run tells the Mac anything new.
     private func forward(_ outputs: [ScrollOutput]) {
+        var movePending = false
+        func flushMove() {
+            if movePending { sendScroll(scrollStroke, scrollTotal, .changed) }
+            movePending = false
+        }
         for output in outputs {
+            if output.phase != .changed && output.phase != .momentumChanged { flushMove() }
             switch output.phase {
             case .began:
                 stroke &+= 1
@@ -412,7 +424,7 @@ final class TrackpadView: UIView {
                 sendScroll(scrollStroke, scrollTotal, .began)
             case .changed:
                 scrollTotal += output.step
-                sendScroll(scrollStroke, scrollTotal, .changed)
+                movePending = true
             case .ended:
                 sendScroll(scrollStroke, scrollTotal, .ended)
             case .momentumBegan:
@@ -433,6 +445,7 @@ final class TrackpadView: UIView {
                 momentumLink = nil
             }
         }
+        flushMove()
     }
 
     private func sendScroll(_ stroke: UInt32, _ total: SIMD2<Double>, _ phase: ScrollEventPhase) {

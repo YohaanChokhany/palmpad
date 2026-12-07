@@ -9,74 +9,106 @@ import PalmpadKit
 /// passes a pointer for the result. `get`/`set` below wrap that pattern. Listeners report
 /// changes made on the Mac too (volume keys, Control Centre, plugging in headphones).
 ///
-/// Callbacks and state live on `queue` (the server queue).
+/// All of it runs on its own queue, never the server's. CoreAudio calls can block (Bluetooth
+/// and AirPlay outputs answer from the device), and so can posting volume keys; on the
+/// server queue either one held up pointer input and heartbeat replies behind every slider
+/// sample, which showed as a ping of a second or more while dragging the volume.
 final class AudioController {
+    /// Called on the audio queue.
     var onChange: ((AudioState) -> Void)?
 
-    private let queue: DispatchQueue
+    private let queue = DispatchQueue(label: "palmpad.helper.audio", qos: .userInteractive)
     private var listening = false
     private var watchedDevice: AudioObjectID = kAudioObjectUnknown
     private var last: AudioState?
     private var volumeCheck: DispatchWorkItem?
-    private lazy var systemListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refresh() }
-    private lazy var deviceListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refresh() }
+    /// The newest slider value not applied yet; samples that arrive meanwhile replace it.
+    private var pendingVolume: Double?
+    private var refreshScheduled = false
+    private var lastHUDKey = Date.distantPast
+    private lazy var systemListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scheduleRefresh() }
+    private lazy var deviceListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scheduleRefresh() }
 
-    init(queue: DispatchQueue) {
-        self.queue = queue
-    }
-
-    var state: AudioState { readState() }
+    /// Read straight from CoreAudio (thread-safe); safe from any queue.
+    var state: AudioState { Self.readState() }
 
     /// The system-wide changes to follow: which output is the default, and which exist.
     private static let systemSelectors = [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices]
 
     func start() {
-        guard !listening else { return }
-        listening = true
-        for selector in Self.systemSelectors {
-            var address = Self.address(selector, scope: kAudioObjectPropertyScopeGlobal)
-            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, systemListener)
+        queue.async { [self] in
+            guard !listening else { return }
+            listening = true
+            for selector in Self.systemSelectors {
+                var address = Self.address(selector, scope: kAudioObjectPropertyScopeGlobal)
+                AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, systemListener)
+            }
+            last = nil
+            refresh()
         }
-        last = nil
-        refresh()
     }
 
     func stop() {
-        guard listening else { return }
-        listening = false
-        for selector in Self.systemSelectors {
-            var address = Self.address(selector, scope: kAudioObjectPropertyScopeGlobal)
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, systemListener)
+        queue.async { [self] in
+            guard listening else { return }
+            listening = false
+            for selector in Self.systemSelectors {
+                var address = Self.address(selector, scope: kAudioObjectPropertyScopeGlobal)
+                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, systemListener)
+            }
+            watch(kAudioObjectUnknown)
         }
-        watch(kAudioObjectUnknown)
     }
 
+    /// Safe from any queue; returns at once.
     func perform(_ command: AudioCommand) {
-        let device = Self.defaultOutput()
-        switch command {
-        case .setVolume(let volume):
-            setVolumeShowingHUD(volume, on: device)
-        case .stepVolume(let up):
-            // Exactly what the Mac's own volume keys do: a sixteenth, unmuting, with the HUD.
-            MediaKeys.press(up ? .soundUp : .soundDown)
-        case .setMuted(let muted):
-            let current: UInt32? = Self.get(kAudioDevicePropertyMute, on: device)
-            if let current {
-                if (current == 1) != muted { MediaKeys.press(.mute) }
-            } else {
-                Self.set(UInt32(muted ? 1 : 0), kAudioDevicePropertyMute, on: device)
+        queue.async { [self] in
+            if case .setVolume(let volume) = command {
+                // A drag sends 20 a second and only the newest matters: if applying one is
+                // slow, the samples that came in meanwhile collapse into one instead of
+                // queueing up and playing back late.
+                let applyQueued = pendingVolume != nil
+                pendingVolume = volume
+                guard !applyQueued else { return }
+                queue.async { [self] in
+                    guard let target = pendingVolume else { return }
+                    pendingVolume = nil
+                    setVolumeShowingHUD(target, on: Self.defaultOutput())
+                    scheduleRefresh()
+                }
+                return
             }
-        case .selectOutput(let uid):
-            guard let target = Self.outputDevices().first(where: { Self.uid(of: $0) == uid }) else { return }
-            var id = target
-            for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice] {
-                var address = Self.address(selector, scope: kAudioObjectPropertyScopeGlobal)
-                AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
-                                           UInt32(MemoryLayout<AudioObjectID>.size), &id)
+            let device = Self.defaultOutput()
+            switch command {
+            case .setVolume:
+                break
+            case .stepVolume(let up):
+                // Exactly what the Mac's own volume keys do: a sixteenth, unmuting, with the HUD.
+                MediaKeys.press(up ? .soundUp : .soundDown)
+            case .setMuted(let muted):
+                let current: UInt32? = Self.get(kAudioDevicePropertyMute, on: device)
+                if let current {
+                    if (current == 1) != muted { MediaKeys.press(.mute) }
+                } else {
+                    Self.set(UInt32(muted ? 1 : 0), kAudioDevicePropertyMute, on: device)
+                }
+            case .selectOutput(let uid):
+                guard let target = Self.outputDevices().first(where: { Self.uid(of: $0) == uid }) else { return }
+                var id = target
+                for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice] {
+                    var address = Self.address(selector, scope: kAudioObjectPropertyScopeGlobal)
+                    AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                               UInt32(MemoryLayout<AudioObjectID>.size), &id)
+                }
             }
+            scheduleRefresh()
         }
-        refresh()
     }
+
+    /// How often a drag presses a volume key. Each key is a system event that macOS's volume
+    /// handler (HUD, and with Shift held the feedback sound) works through one at a time;
+    /// one per slider sample was 20 a second. Between keys the level is set directly.
+    private static let hudKeyInterval: TimeInterval = 0.25
 
     /// Sets an exact level and still shows the Mac's volume HUD, which only the volume keys
     /// bring up: the level is set one quarter step short of the target, and a Shift-Option
@@ -87,10 +119,16 @@ final class AudioController {
         guard let current = Self.volume(of: device) else { return setVolume(target, on: device) }
         let muted: UInt32? = Self.get(kAudioDevicePropertyMute, on: device)
         guard abs(target - current) > 0.001 || muted == 1 else { return }
-        let up = target > current || (target == current && target > 0)
         let step = 1.0 / 64
-        setVolume(up ? max(target - step, 0) : min(target + step, 1), on: device)
-        MediaKeys.press(up ? .soundUp : .soundDown, fine: true)
+        let now = Date()
+        if now.timeIntervalSince(lastHUDKey) >= Self.hudKeyInterval {
+            lastHUDKey = now
+            let up = target > current || (target == current && target > 0)
+            setVolume(up ? max(target - step, 0) : min(target + step, 1), on: device)
+            MediaKeys.press(up ? .soundUp : .soundDown, fine: true)
+        } else {
+            setVolume(target, on: device)
+        }
 
         volumeCheck?.cancel()
         let check = DispatchWorkItem { [weak self] in
@@ -98,7 +136,7 @@ final class AudioController {
             if abs(now - target) > step / 2 {
                 NSLog("Volume key landed at \(now), wanted \(target); setting it directly")
                 self.setVolume(target, on: device)
-                self.refresh()
+                self.scheduleRefresh()
             }
         }
         volumeCheck = check
@@ -114,10 +152,21 @@ final class AudioController {
 
     // MARK: State
 
+    /// One volume change fires several listeners (volume, mute, the key landing): they
+    /// share one read of the state.
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        queue.async { [self] in
+            refreshScheduled = false
+            refresh()
+        }
+    }
+
     private func refresh() {
         let device = Self.defaultOutput()
         if device != watchedDevice { watch(device) }
-        let state = readState()
+        let state = Self.readState()
         guard state != last else { return }
         last = state
         onChange?(state)
@@ -140,7 +189,7 @@ final class AudioController {
         }
     }
 
-    private func readState() -> AudioState {
+    private static func readState() -> AudioState {
         let device = Self.defaultOutput()
         let outputs = Self.outputDevices().compactMap { id -> AudioOutput? in
             guard let uid = Self.uid(of: id) else { return nil }

@@ -21,9 +21,15 @@ struct PairedMac: Codable, Equatable, Identifiable {
 
 /// Connection to the paired helper over mutual TLS, plus the pairing flow.
 ///
-/// Everything runs on the main queue.
+/// Everything runs on the main queue except the connections themselves, which run on
+/// `networkQueue` and hand their events to main.
 @Observable
 final class Session {
+    /// Where connections encode, send and receive. Off main, so a busy frame (SwiftUI
+    /// redrawing the control panel, say) never holds pointer samples back from the network:
+    /// on main, every send waited for the run loop to come round.
+    @ObservationIgnored private let networkQueue = DispatchQueue(label: "palmpad.network", qos: .userInteractive)
+
     /// One per app: the Live Activity's buttons reach the Mac through it from the background.
     static let shared = Session()
 
@@ -345,6 +351,7 @@ final class Session {
         predictedPlaying = nil
         predictedSeek = nil
         predictedBrightness = nil
+        predictedVolume = nil
         onMediaChanged?()
     }
 
@@ -508,8 +515,43 @@ final class Session {
         return item
     }
 
+    /// A volume slider shows the value sent at once and keeps it until the Mac reports it.
     func sendAudio(_ command: AudioCommand) {
+        guard isReady else { return }
         send(.audioCommand(command))
+        if case .setVolume(let level) = command {
+            predictedVolume = (level, Date().addingTimeInterval(Self.volumePredictionTimeout))
+            if var state = audio {
+                state.volume = level
+                // The Mac unmutes when the volume goes up, as its own keys do.
+                if level > 0 { state.muted = false }
+                audio = state
+            }
+        } else {
+            // A button press or output switch: the Mac's next report is the truth.
+            predictedVolume = nil
+        }
+    }
+
+    /// The volume last set from a slider, until a report agrees. Without it, reports the Mac
+    /// sent mid-drag land after the finger lifts and walk the slider back through old
+    /// values before it settles.
+    @ObservationIgnored private var predictedVolume: (level: Double, until: Date)?
+    /// Longer than the other predictions: some outputs (Bluetooth) take a while to report.
+    private static let volumePredictionTimeout: TimeInterval = 3
+    /// How close a report must come to count as the Mac agreeing (a key's quarter step is 1/64).
+    private static let volumeTolerance = 0.02
+
+    private func applyPrediction(to report: AudioState) -> AudioState {
+        guard let held = predictedVolume else { return report }
+        if let level = report.volume, abs(level - held.level) < Self.volumeTolerance || Date() > held.until {
+            predictedVolume = nil
+            return report
+        }
+        var state = report
+        state.volume = held.level
+        if held.level > 0 { state.muted = false }
+        return state
     }
 
     func sendHello() {
@@ -527,9 +569,13 @@ final class Session {
         isResponsive = true
         sendHello()
         if mediaWanted { connection?.send(.media(.subscribe(true))) }
-        heartbeat = Timer.scheduledTimer(withTimeInterval: Self.heartbeatInterval, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: Self.heartbeatInterval, repeats: true) { [weak self] _ in
             self?.heartbeatTick()
         }
+        // Common modes: a default-mode timer stops while any scroll view is being dragged
+        // (settings, the control panel in landscape), which gapped the pings.
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeat = timer
     }
 
     private func stopHeartbeat() {
@@ -582,29 +628,38 @@ final class Session {
     private func makeConnection(to endpoint: NWEndpoint, identity: DeviceIdentity,
                                 expected: CertificateFingerprint, over interface: NWInterface? = nil) -> FramedConnection {
         let parameters = NWParameters.palmpadTLS(
-            identity: identity, isServer: false, verifyQueue: .main,
+            identity: identity, isServer: false, verifyQueue: networkQueue,
             acceptPeer: { $0 == expected }
         )
         if let interface {
             parameters.requiredInterface = interface
             parameters.includePeerToPeer = false
         }
-        let connection = FramedConnection(connection: NWConnection(to: endpoint, using: parameters), queue: .main)
+        let connection = FramedConnection(connection: NWConnection(to: endpoint, using: parameters), queue: networkQueue)
+        // Events arrive on the network queue; the session's state lives on main.
         connection.onStateChange = { [weak self, weak connection] state in
-            guard let self, let connection else { return }
-            if connection === self.connection {
-                self.stateChanged(state)
-            } else if connection === self.probe {
-                self.probeChanged(state)
+            DispatchQueue.main.async {
+                guard let self, let connection else { return }
+                if connection === self.connection {
+                    self.stateChanged(state)
+                } else if connection === self.probe {
+                    self.probeChanged(state)
+                }
             }
         }
         connection.onEnvelope = { [weak self, weak connection] envelope in
-            guard let self, let connection, connection === self.connection else { return }
-            self.received(envelope)
+            // Stamped here, so the ping measures the link and the Mac, not the wait for main.
+            let arrivedAt = MonotonicClock.nowNanoseconds()
+            DispatchQueue.main.async {
+                guard let self, let connection, connection === self.connection else { return }
+                self.received(envelope, arrivedAt: arrivedAt)
+            }
         }
         connection.connection.viabilityUpdateHandler = { [weak self, weak connection] viable in
-            guard let self, let connection, connection === self.connection, !viable, self.isReady else { return }
-            self.reconnectNow()
+            DispatchQueue.main.async {
+                guard let self, let connection, connection === self.connection, !viable, self.isReady else { return }
+                self.reconnectNow()
+            }
         }
         return connection
     }
@@ -764,7 +819,7 @@ final class Session {
         connection = nil
     }
 
-    private func received(_ envelope: Envelope) {
+    private func received(_ envelope: Envelope, arrivedAt: UInt64) {
         switch envelope.message {
         case .pairResult(let result):
             guard let invite = pendingInvite else { return }
@@ -794,7 +849,7 @@ final class Session {
                 disconnect()
                 return
             }
-            let milliseconds = Double(MonotonicClock.nowNanoseconds() - ack.echoSentAt) / 1_000_000
+            let milliseconds = Double(arrivedAt &- ack.echoSentAt) / 1_000_000
             recentRoundTrips.append(milliseconds)
             if lastRoundTripMs == nil || Date().timeIntervalSince(lastDisplayUpdate) >= Self.displayInterval {
                 let sorted = recentRoundTrips.sorted()
@@ -831,7 +886,10 @@ final class Session {
                 onMediaChanged?()
             }
         case .audio(let state):
-            audio = state
+            // Assigning redraws everything that reads it, even with an equal value; a
+            // volume drag brings several reports a second, mostly unchanged.
+            let state = applyPrediction(to: state)
+            if state != audio { audio = state }
         case .goodbye(let goodbye):
             switch goodbye.reason {
             case .idle:
@@ -852,7 +910,8 @@ final class Session {
             cancelRetry()
             disconnect()
         case .macState(let state):
-            macState = applyPrediction(to: state)
+            let state = applyPrediction(to: state)
+            if state != macState { macState = state }
         case .macInfo(let info):
             macInfo = info
             update(currentID) { $0.info = info }

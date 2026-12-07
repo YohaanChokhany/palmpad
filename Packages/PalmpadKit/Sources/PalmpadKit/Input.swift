@@ -132,3 +132,35 @@ public struct CumulativeMotionDecoder: Sendable {
         return (x - appliedX, y - appliedY)
     }
 }
+
+/// Drops motion samples that a newer one in the same batch makes redundant.
+///
+/// Pointer and scroll samples carry the running total since touch-down (design doc 5.4), so
+/// when several arrive in one network read (the link stalled, or the receiver fell behind),
+/// applying only the newest gives the same final position with a fraction of the work, and
+/// the receiver catches up at once instead of replaying the backlog. Only a sample directly
+/// followed by another of the same kind and stroke is dropped, so clicks, phase changes and
+/// anything else keep their place in the stream.
+public enum MotionCoalescing {
+    public static func latest(_ batch: [Envelope]) -> [Envelope] {
+        guard batch.count > 1 else { return batch }
+        var kept: [Envelope] = []
+        kept.reserveCapacity(batch.count)
+        for (index, envelope) in batch.enumerated() {
+            if index + 1 < batch.count, supersedes(batch[index + 1].message, envelope.message) { continue }
+            kept.append(envelope)
+        }
+        return kept
+    }
+
+    private static func supersedes(_ next: Message, _ current: Message) -> Bool {
+        switch (current, next) {
+        case let (.pointer(a), .pointer(b)):
+            return a.stroke == b.stroke
+        case let (.scroll(a), .scroll(b)):
+            return a.stroke == b.stroke && a.phase == .changed && b.phase == .changed
+        default:
+            return false
+        }
+    }
+}

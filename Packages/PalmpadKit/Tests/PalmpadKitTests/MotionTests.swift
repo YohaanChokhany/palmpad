@@ -55,3 +55,50 @@ struct CumulativeMotionDecoderTests {
         }
     }
 }
+
+struct MotionCoalescingTests {
+    private func envelope(_ seq: UInt64, _ message: Message) -> Envelope {
+        Envelope(seq: seq, sentAt: seq, message: message)
+    }
+
+    private func pointer(_ stroke: UInt32, _ x: Double) -> Message {
+        .pointer(PointerMotion(stroke: stroke, x: x, y: 0))
+    }
+
+    private func scroll(_ stroke: UInt32, _ y: Double, _ phase: ScrollEventPhase) -> Message {
+        .scroll(ScrollMotion(stroke: stroke, x: 0, y: y, phase: phase))
+    }
+
+    @Test func keepsOnlyTheNewestPointerSampleOfARun() {
+        let batch = [envelope(1, pointer(1, 1)), envelope(2, pointer(1, 2)), envelope(3, pointer(1, 3))]
+        #expect(MotionCoalescing.latest(batch).map(\.seq) == [3])
+    }
+
+    @Test func coalescedBatchLandsWhereTheFullBatchDoes() {
+        let batch = (1...20).map { envelope(UInt64($0), pointer(1, Double($0 * $0))) }
+        var full = CumulativeMotionDecoder(), coalesced = CumulativeMotionDecoder()
+        var fullX = 0.0, coalescedX = 0.0
+        for e in batch { if case .pointer(let m) = e.message { fullX += full.delta(stroke: m.stroke, seq: e.seq, x: m.x, y: m.y)!.dx } }
+        for e in MotionCoalescing.latest(batch) {
+            if case .pointer(let m) = e.message { coalescedX += coalesced.delta(stroke: m.stroke, seq: e.seq, x: m.x, y: m.y)!.dx }
+        }
+        #expect(fullX == coalescedX)
+    }
+
+    @Test func clicksKeepTheMotionAroundThem() {
+        let click = Message.button(ButtonEvent(button: .left, isDown: true))
+        let batch = [envelope(1, pointer(1, 1)), envelope(2, pointer(1, 2)), envelope(3, click), envelope(4, pointer(1, 3))]
+        #expect(MotionCoalescing.latest(batch).map(\.seq) == [2, 3, 4])
+    }
+
+    @Test func newStrokeIsNotMergedIntoTheOldOne() {
+        let batch = [envelope(1, pointer(1, 5)), envelope(2, pointer(2, 1))]
+        #expect(MotionCoalescing.latest(batch).map(\.seq) == [1, 2])
+    }
+
+    @Test func scrollPhasesAreKept() {
+        let batch = [envelope(1, scroll(4, 1, .began)), envelope(2, scroll(4, 2, .changed)),
+                     envelope(3, scroll(4, 3, .changed)), envelope(4, scroll(4, 3, .ended))]
+        #expect(MotionCoalescing.latest(batch).map(\.seq) == [1, 3, 4])
+    }
+}

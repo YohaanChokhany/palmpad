@@ -68,6 +68,8 @@ final class HelperServer {
     }()
     /// The home page's view of this Mac (D14); the last report, for phones that connect later.
     private var macInfo: MacInfo?
+    /// The Mac state report due after a control panel command.
+    private var macStateReport: DispatchWorkItem?
     private lazy var info: MacInfoReporter = {
         let reporter = MacInfoReporter()
         reporter.onChange = { [weak self] info in
@@ -80,8 +82,9 @@ final class HelperServer {
         return reporter
     }()
     private lazy var audio: AudioController = {
-        let audio = AudioController(queue: queue)
-        audio.onChange = { [weak self] state in self?.broadcastMedia(.audio(state)) }
+        let audio = AudioController()
+        // Reports arrive on the audio queue; peers live on this one.
+        audio.onChange = { [weak self] state in self?.queue.async { self?.broadcastMedia(.audio(state)) } }
         return audio
     }()
 
@@ -455,8 +458,12 @@ final class HelperServer {
             case .setKeepAwake, .setBrightness, .stepBrightness, .setDarkMode:
                 noteInput(peer)
                 controls.perform(command)
-                // Brightness keys and Dark Mode take a moment to land; then report.
-                queue.asyncAfter(deadline: .now() + 0.4) { [self] in broadcastMacState() }
+                // Brightness keys and Dark Mode take a moment to land; then report, once
+                // the commands stop (a brightness drag sends 20 a second).
+                macStateReport?.cancel()
+                let report = DispatchWorkItem { [weak self] in self?.broadcastMacState() }
+                macStateReport = report
+                queue.asyncAfter(deadline: .now() + 0.4, execute: report)
             }
 
         case .pairRequest, .helloAck, .pairResult, .nowPlaying, .image, .audio, .goodbye, .macState, .macInfo:

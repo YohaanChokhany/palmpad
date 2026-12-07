@@ -32,7 +32,8 @@ public final class FramedConnection: @unchecked Sendable {
     public let connection: NWConnection
     public let queue: DispatchQueue
 
-    /// Called on `queue` for each decoded envelope.
+    /// Called on `queue` for each decoded envelope. Motion samples made redundant by a newer
+    /// one in the same read are left out (`MotionCoalescing`).
     public var onEnvelope: ((Envelope) -> Void)?
     /// Called on `queue` on every state change of the underlying connection.
     public var onStateChange: ((NWConnection.State) -> Void)?
@@ -89,8 +90,9 @@ public final class FramedConnection: @unchecked Sendable {
             guard let self else { return }
             if let data, !data.isEmpty {
                 do {
-                    for payload in try self.decoder.append(data) {
-                        self.onEnvelope?(try MessageCodec.decode(payload: payload))
+                    let envelopes = try self.decoder.append(data).map(MessageCodec.decode(payload:))
+                    for envelope in MotionCoalescing.latest(envelopes) {
+                        self.onEnvelope?(envelope)
                     }
                 } catch {
                     // Bad framing or an unknown message: the stream is no longer trustworthy.
