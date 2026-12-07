@@ -37,7 +37,7 @@ The shared protocol has its own tests: `cd Packages/PalmpadKit && swift test`.
 
 ### Keeping the iPhone app from expiring
 
-With a free Apple ID, the iPhone app stops opening 7 days after it was installed. `scripts/reinstall-iphone.sh install-agent` sets up a background job that checks every 15 minutes and reinstalls at most once a day, whenever the phone can be reached (plugged in, or on a network where the Mac can see it). It builds the latest commit from a clean copy, waits while the app is in use unless the copy is about to expire, and sends a notification when the phone needs plugging in or Xcode needs you to sign in again. `scripts/reinstall-iphone.sh status` shows when the installed copy expires; `--now` reinstalls straight away; `uninstall-agent` removes the job.
+With a free Apple ID, the iPhone app stops opening 7 days after it was installed. `scripts/reinstall-iphone.sh install-agent` sets up a background job that checks every 15 minutes and reinstalls at most once a day, whenever the phone can be reached (plugged in, or on a network where the Mac can see it). It builds the latest commit pushed to `origin` from a clean copy (macOS keeps background jobs out of Desktop and Documents, so it never reads your checkout; run `install-agent` again after changing the script or your signing settings), waits while the app is in use unless the copy is about to expire, and sends a notification when the phone needs plugging in or Xcode needs you to sign in again. `scripts/reinstall-iphone.sh status` shows when the installed copy expires; `--now` reinstalls straight away; `uninstall-agent` removes the job.
 
 ## How it's built
 

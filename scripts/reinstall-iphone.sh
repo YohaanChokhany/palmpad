@@ -2,10 +2,17 @@
 # Keeps the iPhone app from expiring.
 #
 # A free Apple ID (Personal Team) signs the iPhone app for 7 days; after that it won't
-# open. This script rebuilds the app from the latest commit (a clean copy, so unfinished
-# edits in the working folder never reach the phone) and installs it with devicectl. It
-# refreshes at most once a day, whenever the phone can be reached: plugged in, or on a
-# network where the Mac can see it. Missing a few days is fine; the copy lasts 7.
+# open. This script rebuilds the app from the latest commit pushed to the repository's
+# origin (a clean copy, so unfinished edits in the working folder never reach the phone)
+# and installs it with devicectl. It refreshes at most once a day, whenever the phone can
+# be reached: plugged in, or on a network where the Mac can see it. Missing a few days is
+# fine; the copy lasts 7.
+#
+# The agent never reads the working folder: macOS keeps background jobs out of Desktop,
+# Documents and Downloads, where a checkout often lives. `install-agent` copies this
+# script and the gitignored signing settings into STATE_DIR and records origin's address;
+# the build fetches from there (over HTTPS, so a public repository needs no login). Run
+# `install-agent` again after changing this script or Config/Signing.xcconfig.
 #
 #   scripts/reinstall-iphone.sh               check, and reinstall if due (what the agent runs)
 #   scripts/reinstall-iphone.sh --now         reinstall now, if the phone can be reached
@@ -43,6 +50,12 @@ now() { date +%s; }
 # MARK: Agent
 
 if [[ ${1:-} == install-agent ]]; then
+    origin=$(git -C "$REPO" remote get-url origin) || { print "No origin remote in $REPO"; exit 1; }
+    # git@github.com:owner/repo.git -> https://github.com/owner/repo.git
+    [[ $origin == git@*:* ]] && origin="https://${${origin#git@}/://}"
+    set_state source "$origin"
+    cp "$REPO/Config/Signing.xcconfig" "$STATE_DIR/Signing.xcconfig" || exit 1
+    cp "${0:A}" "$STATE_DIR/reinstall-iphone.sh" || exit 1
     cat > "$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -50,7 +63,7 @@ if [[ ${1:-} == install-agent ]]; then
 <dict>
     <key>Label</key><string>$LABEL</string>
     <key>ProgramArguments</key>
-    <array><string>/bin/zsh</string><string>${0:A}</string></array>
+    <array><string>/bin/zsh</string><string>$STATE_DIR/reinstall-iphone.sh</string></array>
     <key>StartInterval</key><integer>900</integer>
     <key>RunAtLoad</key><true/>
     <key>ProcessType</key><string>Background</string>
@@ -60,7 +73,7 @@ if [[ ${1:-} == install-agent ]]; then
 </plist>
 PLIST
     launchctl bootout "gui/$UID/$LABEL" 2>/dev/null
-    launchctl bootstrap "gui/$UID" "$PLIST" && print "Installed: checks every 15 minutes. Log: $LOG"
+    launchctl bootstrap "gui/$UID" "$PLIST" && print "Installed: checks every 15 minutes, builds $origin. Log: $LOG"
     exit
 fi
 
@@ -143,13 +156,32 @@ zmodload zsh/system
 touch "$WORK_DIR/lock"
 zsystem flock -t 0 "$WORK_DIR/lock" 2>/dev/null || exit 0
 
-commit=$(git -C "$REPO" rev-parse --short HEAD)
+source_url=$(state source)
+if [[ -z $source_url || ! -f "$STATE_DIR/Signing.xcconfig" ]]; then
+    log "Not set up: run scripts/reinstall-iphone.sh install-agent from the repository"
+    (( force )) && print "Not set up: run scripts/reinstall-iphone.sh install-agent from the repository first."
+    exit 1
+fi
+# The newest commit on origin's default branch, kept in a bare mirror between runs.
+mirror="$WORK_DIR/repo.git"
+if [[ -d $mirror ]]; then
+    git -C "$mirror" fetch --quiet --force origin '+HEAD:refs/heads/build' 2>> "$LOG"
+else
+    git clone --quiet --bare "$source_url" "$mirror" 2>> "$LOG" && \
+        git -C "$mirror" fetch --quiet --force origin '+HEAD:refs/heads/build' 2>> "$LOG"
+fi
+commit=$(git -C "$mirror" rev-parse --short build 2>/dev/null)
+if [[ -z $commit ]]; then
+    log "Couldn't fetch $source_url"
+    (( force )) && print "Couldn't fetch $source_url"
+    exit 1   # offline, most likely; the next check tries again
+fi
 log "Reinstalling commit $commit (${hours_left} h left on the old copy)"
 src="$WORK_DIR/src"
 rm -rf "$src" && mkdir -p "$src"
-git -C "$REPO" archive HEAD | tar -x -C "$src"
+git -C "$mirror" archive build | tar -x -C "$src"
 # Personal signing values are gitignored; the clean copy needs them.
-cp "$REPO/Config/Signing.xcconfig" "$src/Config/" 2>/dev/null
+cp "$STATE_DIR/Signing.xcconfig" "$src/Config/"
 
 build_log="$WORK_DIR/build.log"
 
