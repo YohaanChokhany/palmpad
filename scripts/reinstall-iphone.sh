@@ -30,6 +30,7 @@ set -u
 REFRESH_HOURS=20
 URGENT_HOURS=48
 WARN_HOURS=36
+RENEW_PROFILE_HOURS=96   # build with a fresh signing profile once the cached one has less left
 
 REPO=${0:A:h:h}
 STATE_DIR="$HOME/Library/Application Support/PalmpadReinstall"
@@ -196,6 +197,23 @@ failed() {
     fi
     exit 1
 }
+
+# Xcode reuses a cached provisioning profile until it has expired, so a daily rebuild would
+# keep shipping the same aging profile and the app would still die on day 7. Deleting this
+# app's cached profiles that are close to expiry makes Xcode fetch a fresh 7-day one.
+prefix=$(sed -n 's/^BUNDLE_ID_PREFIX *= *//p' "$src/Config/Signing.xcconfig" | tail -1)
+for profile in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/*.mobileprovision(N) \
+               "$HOME/Library/MobileDevice/Provisioning Profiles"/*.mobileprovision(N); do
+    decoded=$(security cms -D -i "$profile" 2>/dev/null) || continue
+    app_id=$(plutil -extract Entitlements.application-identifier raw - <<< "$decoded" 2>/dev/null)
+    [[ -n "$prefix" && "$app_id" == *."$prefix".ios* ]] || continue
+    expires=$(plutil -extract ExpirationDate raw - <<< "$decoded" 2>/dev/null) || continue
+    left=$(( $(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$expires" +%s) - $(now) ))
+    if (( left < RENEW_PROFILE_HOURS * 3600 )); then
+        rm -f "$profile"
+        log "Dropped a cached profile with $(( left / 3600 )) h left, to get a fresh one"
+    fi
+done
 
 if ! (cd "$src" && xcodegen generate --quiet && \
       xcodebuild -project Palmpad.xcodeproj -scheme PalmpadiOS -configuration Debug \
